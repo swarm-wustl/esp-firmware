@@ -4,6 +4,7 @@
 #include "encoder_bank.h"
 #include "esp32.h"
 #include "tb6612.h"
+#include "uwb_network.h"
 #include "mpu6050.h"
 #include "odometry.h"
 #include "robot.h"
@@ -11,12 +12,6 @@
 #include "session.h"
 #include "swarm_sched.h"
 #include "system.h"
-
-#ifdef CONFIG_K_INITIATOR
-  constexpr bool K_INITIATOR = true;
-#else
-  constexpr bool K_INITIATOR = false;
-#endif
 
 #include "esp_log.h"
 
@@ -177,6 +172,12 @@ constexpr uint32_t EXECUTOR_PERIOD_MS = 10;
 constexpr uint32_t IMU_PERIOD_MS = Robot::DRIVE_PERIOD_MS;
 
 constexpr uint32_t POLL_PERIOD_MS = 100;
+
+#ifdef CONFIG_SWARM_UWB_ANCHOR
+constexpr Uwb::Node UWB_NODE{Uwb::Role::Anchor, CONFIG_SWARM_UWB_INDEX};
+#else
+constexpr Uwb::Node UWB_NODE{Uwb::Role::Robot, CONFIG_SWARM_UWB_INDEX};
+#endif
 } // namespace HW
 
 static HW::PoseMailbox poses;
@@ -205,6 +206,13 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "DW1000 configured");
   } else {
     ESP_LOGE(TAG, "DW1000 configure failed");
+  }
+
+  if (auto r = dwm_sensor.set_identity(Uwb::identity(HW::UWB_NODE)); r) {
+    ESP_LOGI(TAG, "DW1000 address 0x%04X",
+             std::to_underlying(Uwb::address(HW::UWB_NODE)));
+  } else {
+    ESP_LOGE(TAG, "DW1000 identity write failed");
   }
 
 #if defined(CONFIG_MICRO_ROS_ESP_NETIF_WLAN) ||                                \
@@ -317,8 +325,8 @@ extern "C" void app_main(void) {
   // may not work until I2C_PINS are corrected: expect who_am_i retries
   imu.spawn("imu");
 
-  if constexpr (K_INITIATOR) {
-    ESP_LOGI(TAG, "k initiator true");
+  if constexpr (HW::UWB_NODE.role == Uwb::Role::Robot) {
+    ESP_LOGI(TAG, "uwb: robot %u, ranging", HW::UWB_NODE.index);
     [[maybe_unused]] static auto ranging =
         Sched::make_task<4096, configMAX_PRIORITIES - 3>(
             Sched::every<HW::POLL_PERIOD_MS> |
@@ -331,7 +339,7 @@ extern "C" void app_main(void) {
 
     // ranging.spawn("ranging");
   } else {
-    ESP_LOGI(TAG, "k initiator false");
+    ESP_LOGI(TAG, "uwb: anchor %u, responding", HW::UWB_NODE.index);
     // the responder measures t_reply on its own crystal and drift multiplies
     // it, so this task must not be preempted between rx(poll) and tx(reply)
     [[maybe_unused]] static auto responding =

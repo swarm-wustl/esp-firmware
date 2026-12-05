@@ -1,7 +1,27 @@
-menu "My Application Settings"
+menu "Swarm UWB"
 
-  config K_INITIATOR
-    bool "Ultrawide band test initiator"
-    default n
+  choice SWARM_UWB_ROLE
+    prompt "UWB role"
+    default SWARM_UWB_ROBOT
+    help
+        A robot initiates ranging against the anchors; an anchor only
+        responds. The role and index together give the board its short
+        address (Robot::uwb_address).
+
+    config SWARM_UWB_ROBOT
+      bool "Robot"
+
+    config SWARM_UWB_ANCHOR
+      bool "Anchor"
+
+  endchoice
+
+  config SWARM_UWB_INDEX
+    int "Index within the role"
+    range 0 255
+    default 0
+    help
+        Distinct per board of the same role. Anchor N is published as the
+        TF frame anchor_N, so it must match the anchor's surveyed frame.
 
 endmenu
