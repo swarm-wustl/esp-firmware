@@ -78,9 +78,9 @@ from them:
   `requires(... and bus_for<Bus, Registers>)`
 
 `components/swarm_hal/drive.h`, `components/swarm_hal/system.h` and
-`components/l298n/l298n.h` are the worked example: a drive style is one `constexpr` array of inverse-kinematic
+`components/tb6612/tb6612.h` are the worked example: a drive style is one `constexpr` array of inverse-kinematic
 coefficients, and the motor count, names, frame size, `Frame` type and
-pin-table checks all derive from it. `L298N::with_drive_style<S>(rows...)`
+pin-table checks all derive from it. `TB6612::with_drive_style<S>(rows...)`
 builds the config and refuses to produce one whose rows don't match the style.
 Adding a platform means declaring a `wheels<Style::X>()` specialisation and its
 pin rows -- no algorithm is written or specialised. `Swarm::chassis` pairs a
@@ -88,7 +88,7 @@ geometry with a driver and only exists if they fit; `HAL::Claim` lets every
 peripheral declare the pins and channels it takes, so a collision between two
 unrelated subsystems is a build error rather than a mystery on the bench. A
 device lists its sub-devices in `using owns = Swarm::owns<...>` (`DWM` its SPI
-and GPIO, `L298N::MotorDriver` its GPIO and PWM), and that one list does two
+and GPIO, `TB6612::MotorDriver` its GPIO and PWM), and that one list does two
 jobs: `Swarm::claims_of` walks it, so the config sees the whole tree from the
 types it is handed, and it is the only thing `Swarm::make<Sub>(key)` will build.
 Every key is `Swarm::Assembly<T>`, minted by a system that declared `T` or by
@@ -105,7 +105,7 @@ sign for direction, into the `Motor::Frame` a driver runs. The roster comes
 from `UmcDriver::motors`, so the pin table is the only place the motors are
 named.
 
-`Motor::Frame<N>` is what `L298N::MotorDriver::run` takes, and `Drive::Frame<S>`
+`Motor::Frame<N>` is what `TB6612::MotorDriver::run` takes, and `Drive::Frame<S>`
 is that frame sized by a style -- which is why the same driver template serves
 both the wheels and the UMC with no second algorithm. A UMC motor mounted facing
 the other way gets its `in_a`/`in_b` swapped in the pin row.
@@ -195,11 +195,61 @@ The MPU6050 hangs off the same I2C bus as the UMC. The split is the usual one:
 `Imu::Sample` (g, dps, degC), the sensitivity derived from the selected full
 scale, and `Imu::Accumulator`, which averages readings taken at rest into the
 `Imu::Offsets` later samples are corrected by, keeping 1 g on whichever axis
-points up. `components/mpu6050/mpu6050.h` is the device: a register
-description (`Reg`, `Info<R>`, `Field`) a write to a read-only register cannot
-compile against, one `Config` whose sample rate and calibration interval derive
-from the DLPF setting, and a 14-octet burst that becomes a `Reading`. Nothing
-in either file touches IDF, so both run in the `host` tier over `MockI2C`.
+points up. `components/mpu6050/mpu6050.h` is the device: its register map
+(`MPU6050::Map`, built on `Registers`, below), one `Config` whose sample rate
+and calibration interval derive from the DLPF setting, and a 14-octet burst
+that becomes a `Reading`. Nothing in either file touches IDF, so both run in
+the `host` tier over `MockI2C`.
+
+## Registers
+
+`components/swarm_hal/registers.h` is the register description every driver
+shares, after groov. A `Registers::field<"NAME", T, msb, lsb>` is typed -- an
+enum, a bool, an unsigned -- and a `Registers::reg<Address, Layout, Fields...>`
+lists its fields beside its size, access, endianness and reset value. A field
+type also carries a value, so a write names what it sets:
+
+```cpp
+write<Map::PWR_MGMT_1>(SLEEP{false}, CLKSEL{Clock::PllGyroX});
+```
+
+- unnamed fields take the register's reset value, so a write is "the datasheet
+  default plus what I named", whatever the register held; `modify_word` keeps
+  them instead, and is a read-modify-write
+- a field the register doesn't hold, a field named twice, a write to a
+  read-only register, and a read-modify-write of a write-one-to-clear register
+  don't compile; neither does a description whose fields overlap or overrun it
+- the address is a template parameter of the driver's own type -- for the
+  MPU6050 an empty `enum class Address : uint8_t {}`, written `Address{0x1B}`
+  beside the layout -- so `Registers::at<R, Address>` keeps another device's
+  registers out without a second list of register names
+- `frame<R>(header, fields...)` is header plus value, the one thing every bus
+  write sends; the header -- a register number, an SPI command -- is the
+  driver's
+
+The DW1000 uses the same layer (`components/dwm/dwm_regs.h`): its address is
+`dw1000::Address{file, sub}`, from which `dw1000::header<A>()` builds the 1-3
+octet SPI command, and a field can be narrower than its register
+(`field<..., Access::ReadOnly>`, IRQS in write-one-to-clear SYS_STATUS). The
+tuning words the manual gives as bare numbers are one whole-width field each,
+and `DEFAULT_CONFIG` is a tuple of `Registers::set<R>(...)` -- each entry a
+checked write -- that `DWM::write_all` applies in order. `[dwm_mock]` pins
+every octet `configure()` sends.
+
+Radio frames are described the same way (`components/dwm/dwm_frames.h`): an
+IEEE 802.15.4 data frame, PAN-compressed with short addresses at both ends,
+since that is the one shape the DW1000's filter matches against `PANADR`. Its
+wire format is a `Registers::layout` (`components/swarm_hal/register_layouts.h`):
+parts in order, each a whole-octet field or a register of fields (frame
+control), and both `mac::encode` and `mac::decode<M>` read it. Every field name
+sits in exactly one part, so `layout::get<F>` reads `DEST_MODE` out of frame
+control the same way it reads `SEQUENCE` on its own. A layout's registers are
+addressed by `Registers::Offset`, which no driver's `read` accepts.
+`mac::accepts` is the filter's rule in software.
+
+The helpers are `always_inline` and expand packs rather than loop: at `-Og`,
+the IDF default, neither happens on its own, and the encoding was left as real
+64-bit shifts. Each write's octet now folds to a constant.
 
 `ESP32::I2cBus<Pins, Port>` owns the port (Exclusive) and declares SDA/SCL as
 Shared, the same shape as `SpiBus`; `ESP32::I2C<Bus>` is one addressed device
@@ -438,7 +488,7 @@ patch applied yet.
 
 Tests live in `components/dwm/test/`, `components/mpu6050/test/`, `components/swarm_hal/test/` and `components/swarm_sched/test/` (tagged Unity `TEST_CASE`s) and split into two tiers, launched via `test/run.py` (which builds the app then hands off to `pytest-embedded`). Run from inside the container:
 
-- `./test/run.py host` — pure value-type, mock-bus and kinematics unit tests (`[dwm_data]`, `[dwm_mock]`, `[drive]`, `[motor]`, `[pid]`, `[odometry]`, `[control]`, `[watchdog]`, `[imu]`, `[mpu6050]`, `[sched]`), built for the `linux` target and run natively, no board
+- `./test/run.py host` — pure value-type, mock-bus and kinematics unit tests (`[registers]`, `[layout]`, `[dwm_mock]`, `[dwm_frame]`, `[drive]`, `[motor]`, `[pid]`, `[odometry]`, `[control]`, `[watchdog]`, `[imu]`, `[mpu6050]`, `[sched]`), built for the `linux` target and run natively, no board
 - `./test/run.py device` — on-device integration tests (`[dwm_reg]`, `[dwm]`) needing a real DW1000; pytest flashes and runs over serial
 - extra args pass through to pytest, e.g. `./test/run.py host -s`
 
