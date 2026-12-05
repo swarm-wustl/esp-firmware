@@ -3,6 +3,7 @@
 
 #include "arrays.h"
 #include "assembly.h"
+#include "dwm_frames.h"
 #include "dwm_regs.h"
 #include "peripheral_hal.h"
 #include "registers.h"
@@ -19,6 +20,38 @@
 #include <type_traits>
 
 // TODO: add noexcept to classes
+
+namespace dw1000 {
+// an exchange fails on the bus, in the air, or on a frame it didn't expect
+enum class Error : uint8_t { Bus, Timeout, Receive, Length, Control, Kind };
+
+constexpr Error bus_error(HAL::SpiError) { return Error::Bus; }
+
+constexpr Error frame_error(mac::FrameError error) {
+  switch (error) {
+  case mac::FrameError::Length:
+    return Error::Length;
+  case mac::FrameError::Control:
+    return Error::Control;
+  case mac::FrameError::Kind:
+    return Error::Kind;
+  }
+
+  std::unreachable();
+}
+
+// single-sided: half of what the initiator waited, less what the responder
+// held the frame
+constexpr double meters(Ticks round, Ticks reply) {
+  constexpr double seconds_per_tick =
+      static_cast<double>(Ticks::period::num) / Ticks::period::den;
+  constexpr double speed_of_light = 299'792'458.0;
+
+  return (static_cast<double>(round.count()) -
+          static_cast<double>(reply.count())) /
+         2.0 * seconds_per_tick * speed_of_light;
+}
+} // namespace dw1000
 
 template <HAL::GenericSPIController SPI, HAL::GenericGPIOController GPIO,
           auto Pins, typename Bus>
@@ -198,7 +231,7 @@ public:
   // TFLEN counts the payload and its 2-octet FCS
   template <size_t N>
     requires(N + 2 < (1u << dw1000::TFLEN::width))
-  std::expected<void, HAL::SpiError>
+  std::expected<void, dw1000::Error>
   transmit(const std::array<std::byte, N> &payload) {
     uint16_t frame_len = static_cast<uint16_t>(payload.size() + 2); // +2 FCS
     // abort any in-progress RX/TX first, else a stuck transceiver ignores
@@ -211,8 +244,17 @@ public:
               dw1000::TFLEN{static_cast<uint8_t>(frame_len)});
         })
         .and_then([this] { return write<dw1000::Map::SYS_CTRL>(dw1000::TXSTRT{true}); })
+        .transform_error(dw1000::bus_error)
         .and_then([this] { return poll_status<dw1000::TXFRS>(10); })
-        .and_then([this] { return clear_status<dw1000::TXFRS>(); });
+        .and_then([this] {
+          return clear_status<dw1000::TXFRS>().transform_error(dw1000::bus_error);
+        });
+  }
+
+  template <dw1000::mac::Message M>
+  std::expected<void, dw1000::Error> send(const dw1000::mac::Header &header,
+                                          const M &body) {
+    return transmit(dw1000::mac::encode(header, body));
   }
 
   std::expected<void, HAL::SpiError> start_receive() {
@@ -220,41 +262,38 @@ public:
         [this] { return write<dw1000::Map::SYS_CTRL>(dw1000::RXENAB{true}); });
   }
 
-  // Enable RX, wait for a good frame, read it into `out`. Returns payload
-  // length (FCS stripped), capped to out.size(). raw SYS_STATUS, for bring-up
-  // diagnostics
+  // raw SYS_STATUS, for bring-up diagnostics
   std::expected<uint64_t, HAL::SpiError> read_sys_status() {
     return read_status();
   }
 
-  template <size_t N>
-    requires(N <= dw1000::Map::RX_BUFFER::bytes)
-  std::expected<size_t, HAL::SpiError> receive(std::array<std::byte, N> &out,
-                                               int timeout_ms = 100) {
+  // Enable RX, wait for a good frame, and read it only if it is M's length:
+  // a frame cut to fit would decode as if it were whole
+  template <dw1000::mac::Message M>
+  std::expected<dw1000::mac::frame<M>, dw1000::Error>
+  receive(int timeout_ms = 100) {
+    std::array<std::byte, M::wire::bytes> raw{};
+
     // clear any stale RX event bits first, else a leftover RXFCG makes
     // poll_status return immediately with no real frame
     return clear_status<dw1000::RXFCG, dw1000::RXDFR>(dw1000::RxErrors{})
         .and_then([this] { return start_receive(); })
-        .and_then([&]() -> std::expected<size_t, HAL::SpiError> {
-          if (auto r = poll_status<dw1000::RXFCG>(timeout_ms); !r) {
-            return std::unexpected(r.error());
+        .transform_error(dw1000::bus_error)
+        .and_then([&] { return poll_status<dw1000::RXFCG>(timeout_ms); })
+        .and_then([this] {
+          return read<dw1000::Map::RX_FINFO>().transform_error(dw1000::bus_error);
+        })
+        .and_then([&](auto finfo) -> std::expected<void, dw1000::Error> {
+          if (payload_length(finfo) != raw.size()) {
+            return std::unexpected(dw1000::Error::Length);
           }
 
-          auto finfo = read<dw1000::Map::RX_FINFO>();
-          if (!finfo) {
-            return std::unexpected(finfo.error());
-          }
-          const size_t len = frame_length(*finfo);
-
-          size_t payload = len >= 2 ? len - 2u : 0;
-          size_t n = std::min(payload, out.size());
-          if (auto d = read<dw1000::Map::RX_BUFFER>(std::span{out}, n); !d) {
-            return std::unexpected(d.error());
-          }
-          if (auto c = clear_status<dw1000::RXFCG, dw1000::RXDFR>(); !c) {
-            return std::unexpected(c.error());
-          }
-          return n;
+          return read<dw1000::Map::RX_BUFFER>(std::span{raw})
+              .and_then([this] { return clear_status<dw1000::RXFCG, dw1000::RXDFR>(); })
+              .transform_error(dw1000::bus_error);
+        })
+        .and_then([&] {
+          return dw1000::mac::decode<M>(raw).transform_error(dw1000::frame_error);
         });
   }
 
@@ -265,80 +304,63 @@ public:
    *   t_reply = tx(reply) - rx(poll)          [measured by responder, sent
    * back] tof     = (t_round - t_reply) / 2
    */
-  // TODO: split this function up into pure parts (I/O, decode, math)
-  // also have it read cleaner with monadic chaining where applicable
-  std::expected<double, HAL::SpiError> range() {
-    std::array<std::byte, 1> poll{RANGE_POLL};
-    if (auto r = transmit(poll); !r) {
-      return std::unexpected(r.error());
-    }
-    auto t_poll_tx = get_tx_timestamp();
-    if (!t_poll_tx) {
-      return std::unexpected(t_poll_tx.error());
-    }
+  std::expected<double, dw1000::Error> range(dw1000::Identity self) {
+    const dw1000::mac::Header poll{.sequence = 0,
+                                   .pan = self.pan,
+                                   .destination = dw1000::BROADCAST,
+                                   .source = self.address};
 
-    // timing reply: its rx timestamp is t_round's end
-    std::array<std::byte, 1> reply{};
-    if (auto n = receive(reply, 20); !n) {
-      return std::unexpected(n.error());
-    }
-    auto t_reply_rx = get_rx_timestamp();
-    if (!t_reply_rx) {
-      return std::unexpected(t_reply_rx.error());
-    }
-
-    // final frame carries the responder's t_reply (8 LE bytes after the type)
-    std::array<std::byte, 9> final_frame{};
-    if (auto n = receive(final_frame, 20); !n) {
-      return std::unexpected(n.error());
-    }
-    uint64_t t_reply = 0;
-    for (int i = 0; i < 8; ++i) {
-      t_reply |=
-          static_cast<uint64_t>(std::to_integer<uint8_t>(final_frame[1 + i]))
-          << (8 * i);
-    }
-
-    uint64_t t_round = (*t_reply_rx - *t_poll_tx).count();
-    double tof =
-        (static_cast<double>(t_round) - static_cast<double>(t_reply)) / 2.0;
-    return tof * SECONDS_PER_TICK * SPEED_OF_LIGHT;
+    return send(poll, dw1000::mac::Poll{})
+        .and_then([this] { return tx_timestamp(); })
+        .and_then([this](dw1000::Timestamp sent) {
+          // timing reply: its rx timestamp is t_round's end
+          return receive<dw1000::mac::Reply>(20)
+              .and_then([this](const auto &) { return rx_timestamp(); })
+              .transform([sent](dw1000::Timestamp heard) { return heard - sent; });
+        })
+        .and_then([this](dw1000::Ticks round) {
+          return receive<dw1000::mac::Final>(20).transform(
+              [round](const dw1000::mac::frame<dw1000::mac::Final> &final_frame) {
+                return dw1000::meters(
+                    round, dw1000::Ticks{final_frame.body
+                                             .get<dw1000::mac::REPLY_TIME>()});
+              });
+        });
   }
 
   // Responder side: wait for a poll, send a timing reply, then a final frame
   // carrying t_reply = tx(reply) - rx(poll).
-  std::expected<void, HAL::SpiError> respond(int timeout_ms = 1000) {
-    std::array<std::byte, 1> poll{};
-    if (auto n = receive(poll, timeout_ms); !n) {
-      return std::unexpected(n.error());
-    }
-    auto t_poll_rx = get_rx_timestamp();
-    if (!t_poll_rx) {
-      return std::unexpected(t_poll_rx.error());
-    }
+  std::expected<void, dw1000::Error> respond(dw1000::Identity self,
+                                             int timeout_ms = 1000) {
+    return receive<dw1000::mac::Poll>(timeout_ms).and_then(
+        [this, self](const dw1000::mac::frame<dw1000::mac::Poll> &poll) {
+          const dw1000::mac::Header back{.sequence = poll.header.sequence,
+                                         .pan = self.pan,
+                                         .destination = poll.header.source,
+                                         .source = self.address};
 
-    std::array<std::byte, 1> reply{RANGE_REPLY};
-    if (auto r = transmit(reply); !r) {
-      return std::unexpected(r.error());
-    }
-    auto t_reply_tx = get_tx_timestamp();
-    if (!t_reply_tx) {
-      return std::unexpected(t_reply_tx.error());
-    }
-
-    uint64_t t_reply = (*t_reply_tx - *t_poll_rx).count();
-    std::array<std::byte, 9> final_frame{RANGE_REPLY};
-    for (int i = 0; i < 8; ++i) {
-      final_frame[1 + i] = std::byte((t_reply >> (8 * i)) & 0xFF);
-    }
-    return transmit(final_frame);
+          return rx_timestamp()
+              .and_then([this, &back](dw1000::Timestamp heard) {
+                return send(back, dw1000::mac::Reply{})
+                    .and_then([this] { return tx_timestamp(); })
+                    .transform(
+                        [heard](dw1000::Timestamp sent) { return sent - heard; });
+              })
+              .and_then([this, &back](dw1000::Ticks reply) {
+                return send(back, dw1000::mac::Final{
+                                      dw1000::mac::REPLY_TIME{reply.count()}});
+              });
+        });
   }
 
 private:
-  static constexpr double SECONDS_PER_TICK = 1.0 / 63'897'600'000.0;
-  static constexpr double SPEED_OF_LIGHT = 299'792'458.0;
-  static constexpr std::byte RANGE_POLL{0x01};
-  static constexpr std::byte RANGE_REPLY{0x02};
+  std::expected<dw1000::Timestamp, dw1000::Error> rx_timestamp() {
+    return get_rx_timestamp().transform_error(dw1000::bus_error);
+  }
+
+  std::expected<dw1000::Timestamp, dw1000::Error> tx_timestamp() {
+    return get_tx_timestamp().transform_error(dw1000::bus_error);
+  }
 
   std::expected<uint64_t, HAL::SpiError> read_status() {
     return read<dw1000::Map::SYS_STATUS>().transform([](auto status) {
@@ -346,10 +368,15 @@ private:
     });
   }
 
-  // RXFLE extends RXFLEN past the standard 127 octets
-  static constexpr size_t frame_length(Registers::value<dw1000::Map::RX_FINFO> finfo) {
-    return (static_cast<size_t>(finfo.template get<dw1000::RXFLE>()) << 7) |
-           finfo.template get<dw1000::RXFLEN>();
+  // RXFLE extends RXFLEN past the standard 127 octets, and the length counts
+  // the 2-octet FCS, which RX_BUFFER holds but the frame doesn't
+  static constexpr size_t
+  payload_length(Registers::value<dw1000::Map::RX_FINFO> finfo) {
+    const size_t length =
+        (static_cast<size_t>(finfo.template get<dw1000::RXFLE>()) << 7) |
+        finfo.template get<dw1000::RXFLEN>();
+
+    return length >= 2 ? length - 2 : 0;
   }
 
   template <typename... Es>
@@ -370,23 +397,22 @@ private:
   }
 
   // poll SYS_STATUS until `mask` is set, an RX error appears, or we time out
-  // TODO: distinct DWMError for timeout / rx-error vs a genuine SPI failure
   template <typename Event>
-  std::expected<void, HAL::SpiError> poll_status(int timeout_ms) {
+  std::expected<void, dw1000::Error> poll_status(int timeout_ms) {
     for (int i = 0; i < timeout_ms; ++i) {
       auto s = read<dw1000::Map::SYS_STATUS>();
       if (!s) {
-        return std::unexpected(s.error());
+        return std::unexpected(dw1000::Error::Bus);
       }
       if (s->template get<Event>()) {
         return {};
       }
       if (any_of(*s, dw1000::RxErrors{})) {
-        return std::unexpected(HAL::SpiError::TransferFailed);
+        return std::unexpected(dw1000::Error::Receive);
       }
       gpio_.delay_ms(1);
     }
-    return std::unexpected(HAL::SpiError::Timeout);
+    return std::unexpected(dw1000::Error::Timeout);
   }
 
   // manual 2.5.5.10 Table 4: force sys clock, kick OTP->LDE, restore clock

@@ -178,6 +178,8 @@ constexpr Uwb::Node UWB_NODE{Uwb::Role::Anchor, CONFIG_SWARM_UWB_INDEX};
 #else
 constexpr Uwb::Node UWB_NODE{Uwb::Role::Robot, CONFIG_SWARM_UWB_INDEX};
 #endif
+
+constexpr dw1000::Identity UWB_IDENTITY = Uwb::identity(UWB_NODE);
 } // namespace HW
 
 static HW::PoseMailbox poses;
@@ -208,9 +210,9 @@ extern "C" void app_main(void) {
     ESP_LOGE(TAG, "DW1000 configure failed");
   }
 
-  if (auto r = dwm_sensor.set_identity(Uwb::identity(HW::UWB_NODE)); r) {
+  if (auto r = dwm_sensor.set_identity(HW::UWB_IDENTITY); r) {
     ESP_LOGI(TAG, "DW1000 address 0x%04X",
-             std::to_underlying(Uwb::address(HW::UWB_NODE)));
+             std::to_underlying(HW::UWB_IDENTITY.address));
   } else {
     ESP_LOGE(TAG, "DW1000 identity write failed");
   }
@@ -330,7 +332,7 @@ extern "C" void app_main(void) {
     [[maybe_unused]] static auto ranging =
         Sched::make_task<4096, configMAX_PRIORITIES - 3>(
             Sched::every<HW::POLL_PERIOD_MS> |
-            Sched::then([&dwm_sensor] { return dwm_sensor.range(); }) |
+            Sched::then([&dwm_sensor] { return dwm_sensor.range(HW::UWB_IDENTITY); }) |
             Sched::to([](double meters) {
               if (!session.send<HW::UwbRange>(meters)) {
                 ESP_LOGW(TAG, "Dropped range: publish channel full");
@@ -345,7 +347,7 @@ extern "C" void app_main(void) {
     [[maybe_unused]] static auto responding =
         Sched::make_task<4096, configMAX_PRIORITIES - 1>(
             Sched::every<HW::POLL_PERIOD_MS> |
-            Sched::to([&dwm_sensor] { return dwm_sensor.respond(); }));
+            Sched::to([&dwm_sensor] { return dwm_sensor.respond(HW::UWB_IDENTITY); }));
 
     // responding.spawn("responding");
   }

@@ -174,24 +174,20 @@ TEST_CASE("dw1000: a block's length is checked where it's written",
   TEST_ASSERT_TRUE(true);
 }
 
-TEST_CASE("receive: a frame longer than the buffer is cut to the buffer",
+TEST_CASE("receive: a frame of another length is refused unread",
           "[dwm_mock]") {
   Fixture fixture = Fixture::get();
-  // RXFCG set, and as RX_FINFO: RXFLEN 0x40 -- a 62-octet payload
+  // RXFCG set, and as RX_FINFO: RXFLEN 0x40 -- a 62-octet payload, not a poll
   fixture.transcript.read_response = bytes({0x40, 0x40, 0x00, 0x00, 0x00});
 
-  std::array<std::byte, 9> out{};
-  const auto n = fixture.dwm.receive(out);
+  const auto frame = fixture.dwm.receive<dw1000::mac::Poll>();
 
-  TEST_ASSERT_TRUE(n.has_value());
-  TEST_ASSERT_EQUAL_UINT32(9, *n);
-
-  const auto &transfers = fixture.transcript.transfers;
-  const auto buffer_read = std::ranges::find_if(transfers, [](const Transfer &t) {
-    return t.tx.size() == 1 && t.tx[0] == std::byte{0x11};
-  });
-  TEST_ASSERT_TRUE(buffer_read != transfers.end());
-  TEST_ASSERT_EQUAL_UINT32(9, buffer_read->rx);
+  TEST_ASSERT_FALSE(frame.has_value());
+  TEST_ASSERT_EQUAL(dw1000::Error::Length, frame.error());
+  TEST_ASSERT_TRUE(std::ranges::none_of(
+      fixture.transcript.transfers, [](const Transfer &t) {
+        return t.tx.size() == 1 && t.tx[0] == std::byte{0x11};
+      }));
 }
 
 TEST_CASE("device id: four octets read little-endian", "[dwm_mock]") {
@@ -332,12 +328,45 @@ TEST_CASE("receive: frame length is RXFLE over RXFLEN, less the FCS",
           "[dwm_mock]") {
   Fixture fixture = Fixture::get();
   // one response serves every read: RXFCG set for the poll, and as RX_FINFO
-  // the same octets give RXFLEN 0x40 | RXFLE 0 -- a 64-octet frame
-  fixture.transcript.read_response = bytes({0x40, 0x40, 0x00, 0x00, 0x00});
+  // the same octets give RXFLEN 0x0C | RXFLE 0 -- a 12-octet frame, a poll
+  // and its FCS. As the frame itself they are no frame control we send
+  fixture.transcript.read_response = bytes({0x0C, 0x40, 0x00, 0x00, 0x00});
 
-  std::array<std::byte, 128> out{};
-  const auto n = fixture.dwm.receive(out);
+  const auto frame = fixture.dwm.receive<dw1000::mac::Poll>();
 
-  TEST_ASSERT_TRUE(n.has_value());
-  TEST_ASSERT_EQUAL_UINT32(62, *n);
+  TEST_ASSERT_FALSE(frame.has_value());
+  TEST_ASSERT_EQUAL(dw1000::Error::Control, frame.error());
+
+  const auto &transfers = fixture.transcript.transfers;
+  const auto buffer_read = std::ranges::find_if(transfers, [](const Transfer &t) {
+    return t.tx.size() == 1 && t.tx[0] == std::byte{0x11};
+  });
+  TEST_ASSERT_TRUE(buffer_read != transfers.end());
+  TEST_ASSERT_EQUAL_UINT32(dw1000::mac::Poll::wire::bytes, buffer_read->rx);
+}
+
+TEST_CASE("send: the frame is the encoded header and message", "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  fixture.transcript.read_response = bytes({0x80, 0x00, 0x00, 0x00, 0x00});
+
+  const dw1000::mac::Header header{.sequence = 7,
+                                   .pan = dw1000::PanId{0xDECA},
+                                   .destination = dw1000::ShortAddress{0x0A01},
+                                   .source = dw1000::ShortAddress{0x0001}};
+  TEST_ASSERT_TRUE(fixture.dwm.send(header, dw1000::mac::Poll{}).has_value());
+
+  const auto writes = fixture.transcript.writes();
+  TEST_ASSERT_TRUE(writes.size() >= 2);
+  check_bytes(bytes({0x89, 0x41, 0x88, 0x07, 0xCA, 0xDE, 0x01, 0x0A, 0x01,
+                     0x00, 0x01}),
+              writes[1]);
+}
+
+TEST_CASE("meters: half the round less the reply, at the speed of light",
+          "[dwm_mock]") {
+  // 1000 ticks of flight each way is ~4.69 m
+  const dw1000::Ticks reply{500'000};
+  const dw1000::Ticks round{reply.count() + 2 * 1000};
+
+  TEST_ASSERT_DOUBLE_WITHIN(1e-3, 4.6917, dw1000::meters(round, reply));
 }

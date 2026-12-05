@@ -155,13 +155,11 @@ constexpr bool accepts(Identity self, const Header &header) {
 #endif
 
 // TODO next steps for addressed ranging:
-// 4. DWM transmit/receive in terms of mac::encode / mac::decode<M>, replacing
-//    the one-octet RANGE_POLL/RANGE_REPLY frames and the hand-rolled t_reply
-//    loops in dwm.h; check idf.py size once frames are in the app
 // 5. addressed range(anchor) / respond(): poll -> reply -> final, drop frames
-//    that fail mac::accepts or carry the wrong sequence. uwb/range then
-//    carries Uwb::anchor_frame of the replying peer, not UWB_FRAME,
-//    and the robot needs the anchor count to cycle through
+//    that fail mac::accepts or carry the wrong sequence. range() still polls
+//    BROADCAST with sequence 0; respond() already replies to the poll's
+//    source. uwb/range then carries Uwb::anchor_frame of the replying peer,
+//    not UWB_FRAME, and the robot needs the anchor count to cycle through
 // 6. [dwm_mock] tests pinning every octet of that exchange
 // 7. bench: software filter first, then SYS_CFG FFEN + FFAD + RXAUTR (without
 //    RXAUTR a rejected frame leaves the receiver idle)
