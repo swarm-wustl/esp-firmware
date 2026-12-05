@@ -31,7 +31,6 @@ inline constexpr char UWB_TOPIC[] = "uwb/range";
 // common to all of them
 inline constexpr char ODOM_FRAME[] = "odom";
 inline constexpr char BASE_FRAME[] = "base_link";
-inline constexpr char UWB_FRAME[] = "uwb_link";
 
 // "swarm_1" + "base_link" -> "swarm_1/base_link". The board's namespace is
 // fixed at build time, so its frames are built here rather than at boot; the

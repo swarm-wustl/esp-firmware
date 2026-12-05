@@ -150,16 +150,21 @@ constexpr bool accepts(Identity self, const Header &header) {
          (header.destination == self.address ||
           header.destination == BROADCAST);
 }
+
+// the frame that continues an exchange: one this node hears, from the peer it
+// is talking to, in the round it started. A late answer to an earlier round,
+// or another pair's exchange, fails it
+constexpr bool answers(Identity self, ShortAddress peer, uint8_t sequence,
+                       const Header &header) {
+  return accepts(self, header) && header.source == peer &&
+         header.sequence == sequence;
+}
 } // namespace dw1000::mac
 
 #endif
 
 // TODO next steps for addressed ranging:
-// 5. addressed range(anchor) / respond(): poll -> reply -> final, drop frames
-//    that fail mac::accepts or carry the wrong sequence. range() still polls
-//    BROADCAST with sequence 0; respond() already replies to the poll's
-//    source. uwb/range then carries Uwb::anchor_frame of the replying peer,
-//    not UWB_FRAME, and the robot needs the anchor count to cycle through
-// 6. [dwm_mock] tests pinning every octet of that exchange
+// 6. [dwm_mock] tests pinning every octet of a whole exchange, which wants a
+//    mock that answers each read from a script rather than one response
 // 7. bench: software filter first, then SYS_CFG FFEN + FFAD + RXAUTR (without
 //    RXAUTR a rejected frame leaves the receiver idle)

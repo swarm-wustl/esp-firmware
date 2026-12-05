@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "fixed_string.h"
 
@@ -75,10 +76,17 @@ struct publishes {
   static constexpr QoS qos = Q;
 };
 
+// a frame named by the payload, as a range names the anchor that answered.
+// It returns a fixed width, so the session holds the storage once instead of
+// allocating per message
+template <auto FrameId, typename Payload>
+concept FrameFromPayload =
+    requires(const Payload &payload) { FrameId(payload).view(); };
+
 // a publisher that owns the channel feeding it, so a producer on another task
 // hands over a plain value and never touches an rcl handle. Fill converts the
 // payload into the message; the header is the session's business
-template <Described Msg, name Topic, name FrameId, typename Payload, auto Fill,
+template <Described Msg, name Topic, auto FrameId, typename Payload, auto Fill,
           size_t Depth = 8, QoS Q = QoS::SENSOR_DATA>
 struct streams {
   using kind = stream_kind;
@@ -91,8 +99,16 @@ struct streams {
   static constexpr size_t depth = Depth;
   static constexpr QoS qos = Q;
 
+  static constexpr bool frame_per_payload = FrameFromPayload<FrameId, Payload>;
+
   static_assert(std::invocable<decltype(Fill), Msg &, const Payload &>,
                 "Fill must be callable as Fill(message, payload)");
+  static_assert(frame_per_payload ||
+                    std::convertible_to<decltype(FrameId), const char *>,
+                "FrameId must be a name, or callable as FrameId(payload) and "
+                "return a fixed_string");
+  static_assert(!frame_per_payload || Stamped<Msg>,
+                "a frame per payload needs a message with a header");
 };
 
 template <typename T>

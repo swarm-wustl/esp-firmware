@@ -59,6 +59,15 @@ template <Publishes Decl> struct entity<Decl> {
   bool created = false;
 };
 
+template <typename Decl> struct frame_storage {};
+
+template <typename Decl>
+  requires Decl::frame_per_payload
+struct frame_storage<Decl> {
+  decltype(Decl::frame_id(std::declval<const typename Decl::payload_type &>()))
+      name{};
+};
+
 template <Streams Decl> struct entity<Decl> {
   using declaration = Decl;
   using channel_type = Queue<typename Decl::payload_type, Decl::depth>;
@@ -66,6 +75,7 @@ template <Streams Decl> struct entity<Decl> {
   rcl_publisher_t handle{};
   typename Decl::message_type message{};
   channel_type channel{};
+  [[no_unique_address]] frame_storage<Decl> frame{};
   bool created = false;
 };
 } // namespace detail
@@ -319,7 +329,13 @@ private:
       e.created = true;
 
       if constexpr (Streams<Decl>) {
-        if constexpr (Stamped<typename Decl::message_type>) {
+        if constexpr (Decl::frame_per_payload) {
+          // the message is never fini'd, so its frame_id can borrow storage
+          // the entity owns for as long as the session does
+          e.message.header.frame_id = {.data = e.frame.name.value,
+                                       .size = 0,
+                                       .capacity = sizeof(e.frame.name.value)};
+        } else if constexpr (Stamped<typename Decl::message_type>) {
           rosidl_runtime_c__String__assign(&e.message.header.frame_id,
                                            Decl::frame_id);
         }
@@ -351,6 +367,11 @@ private:
     if constexpr (Streams<Decl>) {
       while (auto sample = e.channel.pop(0)) {
         Decl::fill(e.message, *sample);
+
+        if constexpr (Decl::frame_per_payload) {
+          e.frame.name = Decl::frame_id(*sample);
+          e.message.header.frame_id.size = e.frame.name.view().size();
+        }
 
         if constexpr (Stamped<typename Decl::message_type>) {
           stamp(e.message);

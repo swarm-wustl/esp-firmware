@@ -125,3 +125,26 @@ TEST_CASE("mac: a node hears its own address and broadcast, nothing else",
   TEST_ASSERT_FALSE(mac::accepts(kAnchor, to(kAnchor.pan, ShortAddress{0x0A02})));
   TEST_ASSERT_FALSE(mac::accepts(kAnchor, to(PanId{0xBEEF}, kAnchor.address)));
 }
+
+TEST_CASE("mac: an answer is heard, from the peer polled, in its round",
+          "[dwm_frame]") {
+  constexpr dw1000::Identity robot{.pan = kAnchor.pan,
+                                   .address = ShortAddress{0x0001}};
+  constexpr mac::Header reply{.sequence = 7,
+                              .pan = kAnchor.pan,
+                              .destination = robot.address,
+                              .source = kAnchor.address};
+
+  auto with = [&reply](auto change) {
+    mac::Header out = reply;
+    change(out);
+    return out;
+  };
+
+  TEST_ASSERT_TRUE(mac::answers(robot, kAnchor.address, 7, reply));
+  TEST_ASSERT_FALSE(mac::answers(robot, kAnchor.address, 6, reply));
+  TEST_ASSERT_FALSE(mac::answers(robot, ShortAddress{0x0A02}, 7, reply));
+  TEST_ASSERT_FALSE(mac::answers(
+      robot, kAnchor.address, 7,
+      with([](mac::Header &h) { h.destination = ShortAddress{0x0002}; })));
+}

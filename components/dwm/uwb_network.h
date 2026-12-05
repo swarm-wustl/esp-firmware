@@ -59,6 +59,26 @@ anchor_frame(uint8_t index) {
 
   return out;
 }
+
+// one anchor per round, in turn, and the round's low octet as the sequence
+struct Turn {
+  uint8_t anchor;
+  uint8_t sequence;
+};
+
+constexpr Turn turn(uint32_t round, uint8_t anchors) {
+  return {.anchor = static_cast<uint8_t>(round % anchors),
+          .sequence = static_cast<uint8_t>(round)};
+}
+
+struct Range {
+  uint8_t anchor;
+  double meters;
+};
+
+constexpr auto range_frame(const Range &range) {
+  return anchor_frame(range.anchor);
+}
 } // namespace Uwb
 
 #endif

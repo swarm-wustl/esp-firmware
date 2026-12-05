@@ -24,4 +24,12 @@ menu "Swarm UWB"
         Distinct per board of the same role. Anchor N is published as the
         TF frame anchor_N, so it must match the anchor's surveyed frame.
 
+  config SWARM_UWB_ANCHORS
+    int "Anchors a robot ranges"
+    range 1 255
+    default 4
+    help
+        A robot polls anchors 0 to this less one, one per period, in turn.
+        Ignored on an anchor.
+
 endmenu

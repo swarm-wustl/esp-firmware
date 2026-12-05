@@ -44,6 +44,11 @@
     return msg.data;
 }
 
+static void fill_uwb_range(sensor_msgs__msg__Range &msg,
+                           const Uwb::Range &range) {
+  Robot::fill_range(msg, range.meters);
+}
+
 namespace HW {
 using SPI = ESP32::SPI;
 using SpiBus = ESP32::SpiBus;
@@ -140,12 +145,9 @@ using UmcCmd =
 
 constexpr auto BASE_FRAME =
     Robot::frame_in(CONFIG_SWARM_ROS_NAMESPACE, Robot::BASE_FRAME);
-constexpr auto UWB_FRAME =
-    Robot::frame_in(CONFIG_SWARM_ROS_NAMESPACE, Robot::UWB_FRAME);
-
 using UwbRange =
-    ROS::streams<sensor_msgs__msg__Range, Robot::UWB_TOPIC, UWB_FRAME,
-                 double, &Robot::fill_range<sensor_msgs__msg__Range>>;
+    ROS::streams<sensor_msgs__msg__Range, Robot::UWB_TOPIC, &Uwb::range_frame,
+                 Uwb::Range, &fill_uwb_range>;
 
 // the mean twist over each publish period rather than a sample of it, so an
 // EKF integrating at 5Hz retraces what the control loop integrated at 50Hz.
@@ -180,6 +182,8 @@ constexpr Uwb::Node UWB_NODE{Uwb::Role::Robot, CONFIG_SWARM_UWB_INDEX};
 #endif
 
 constexpr dw1000::Identity UWB_IDENTITY = Uwb::identity(UWB_NODE);
+
+constexpr uint8_t UWB_ANCHORS = CONFIG_SWARM_UWB_ANCHORS;
 } // namespace HW
 
 static HW::PoseMailbox poses;
@@ -332,9 +336,17 @@ extern "C" void app_main(void) {
     [[maybe_unused]] static auto ranging =
         Sched::make_task<4096, configMAX_PRIORITIES - 3>(
             Sched::every<HW::POLL_PERIOD_MS> |
-            Sched::then([&dwm_sensor] { return dwm_sensor.range(HW::UWB_IDENTITY); }) |
-            Sched::to([](double meters) {
-              if (!session.send<HW::UwbRange>(meters)) {
+            Sched::then([&dwm_sensor, round = uint32_t{0}]() mutable {
+              const Uwb::Turn turn = Uwb::turn(round++, HW::UWB_ANCHORS);
+              const auto anchor = Uwb::address({Uwb::Role::Anchor, turn.anchor});
+
+              return dwm_sensor.range(HW::UWB_IDENTITY, anchor, turn.sequence)
+                  .transform([turn](double meters) {
+                    return Uwb::Range{.anchor = turn.anchor, .meters = meters};
+                  });
+            }) |
+            Sched::to([](const Uwb::Range &range) {
+              if (!session.send<HW::UwbRange>(range)) {
                 ESP_LOGW(TAG, "Dropped range: publish channel full");
               }
             }));

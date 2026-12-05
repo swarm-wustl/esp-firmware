@@ -55,3 +55,18 @@ TEST_CASE("uwb: an anchor's frame is anchor_ and its index", "[uwb_network]") {
   TEST_ASSERT_EQUAL_STRING("anchor_42", Uwb::anchor_frame(42));
   TEST_ASSERT_EQUAL_STRING("anchor_255", Uwb::anchor_frame(255));
 }
+
+TEST_CASE("uwb: rounds take the anchors in turn, the sequence counts on",
+          "[uwb_network]") {
+  TEST_ASSERT_EQUAL_UINT8(0, Uwb::turn(0, 4).anchor);
+  TEST_ASSERT_EQUAL_UINT8(3, Uwb::turn(3, 4).anchor);
+  TEST_ASSERT_EQUAL_UINT8(0, Uwb::turn(4, 4).anchor);
+  TEST_ASSERT_EQUAL_UINT8(4, Uwb::turn(4, 4).sequence);
+  TEST_ASSERT_EQUAL_UINT8(0, Uwb::turn(256, 4).sequence);
+}
+
+TEST_CASE("uwb: a range is published in the frame of its anchor",
+          "[uwb_network]") {
+  TEST_ASSERT_EQUAL_STRING(
+      "anchor_3", Uwb::range_frame({.anchor = 3, .meters = 1.5}));
+}

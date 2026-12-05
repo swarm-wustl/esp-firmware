@@ -345,6 +345,36 @@ TEST_CASE("receive: frame length is RXFLE over RXFLEN, less the FCS",
   TEST_ASSERT_EQUAL_UINT32(dw1000::mac::Poll::wire::bytes, buffer_read->rx);
 }
 
+TEST_CASE("await: frames it doesn't want cost time, not the exchange",
+          "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  // every read says a good frame arrived, every frame is the wrong length
+  fixture.transcript.read_response = bytes({0x40, 0x40, 0x00, 0x00, 0x00});
+
+  const auto frame = fixture.dwm.await<dw1000::mac::Poll>(
+      5, [](const dw1000::mac::Header &) { return true; });
+
+  TEST_ASSERT_FALSE(frame.has_value());
+  TEST_ASSERT_EQUAL(dw1000::Error::Timeout, frame.error());
+  TEST_ASSERT_EQUAL(5, std::ranges::count_if(
+                           fixture.transcript.transfers, [](const Transfer &t) {
+                             return t.tx.size() == 1 &&
+                                    t.tx[0] == std::byte{0x0F} && t.rx > 0;
+                           }));
+}
+
+TEST_CASE("await: a bus failure ends it at once", "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  fixture.transcript.fail_with = HAL::SpiError::TransferFailed;
+
+  const auto frame = fixture.dwm.await<dw1000::mac::Poll>(
+      100, [](const dw1000::mac::Header &) { return true; });
+
+  TEST_ASSERT_FALSE(frame.has_value());
+  TEST_ASSERT_EQUAL(dw1000::Error::Bus, frame.error());
+  TEST_ASSERT_EQUAL_UINT32(1, fixture.transcript.transfers.size());
+}
+
 TEST_CASE("send: the frame is the encoded header and message", "[dwm_mock]") {
   Fixture fixture = Fixture::get();
   fixture.transcript.read_response = bytes({0x80, 0x00, 0x00, 0x00, 0x00});

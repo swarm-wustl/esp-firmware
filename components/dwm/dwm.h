@@ -11,6 +11,7 @@
 #include "system.h"
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstring>
 #include <expected>
 #include <span>
@@ -26,6 +27,13 @@ namespace dw1000 {
 enum class Error : uint8_t { Bus, Timeout, Receive, Length, Control, Kind };
 
 constexpr Error bus_error(HAL::SpiError) { return Error::Bus; }
+
+// what a listener can let pass and keep listening: a frame that isn't the one
+// it waits for, or one the receiver couldn't make out. The bus failing, or the
+// deadline, ends the exchange
+constexpr bool passes(Error error) {
+  return error != Error::Bus && error != Error::Timeout;
+}
 
 constexpr Error frame_error(mac::FrameError error) {
   switch (error) {
@@ -245,7 +253,10 @@ public:
         })
         .and_then([this] { return write<dw1000::Map::SYS_CTRL>(dw1000::TXSTRT{true}); })
         .transform_error(dw1000::bus_error)
-        .and_then([this] { return poll_status<dw1000::TXFRS>(10); })
+        .and_then([this] {
+          int budget_ms = 10;
+          return poll_status<dw1000::TXFRS>(budget_ms);
+        })
         .and_then([this] {
           return clear_status<dw1000::TXFRS>().transform_error(dw1000::bus_error);
         });
@@ -272,29 +283,26 @@ public:
   template <dw1000::mac::Message M>
   std::expected<dw1000::mac::frame<M>, dw1000::Error>
   receive(int timeout_ms = 100) {
-    std::array<std::byte, M::wire::bytes> raw{};
+    int budget_ms = timeout_ms;
 
-    // clear any stale RX event bits first, else a leftover RXFCG makes
-    // poll_status return immediately with no real frame
-    return clear_status<dw1000::RXFCG, dw1000::RXDFR>(dw1000::RxErrors{})
-        .and_then([this] { return start_receive(); })
-        .transform_error(dw1000::bus_error)
-        .and_then([&] { return poll_status<dw1000::RXFCG>(timeout_ms); })
-        .and_then([this] {
-          return read<dw1000::Map::RX_FINFO>().transform_error(dw1000::bus_error);
-        })
-        .and_then([&](auto finfo) -> std::expected<void, dw1000::Error> {
-          if (payload_length(finfo) != raw.size()) {
-            return std::unexpected(dw1000::Error::Length);
-          }
+    return receive_within<M>(budget_ms);
+  }
 
-          return read<dw1000::Map::RX_BUFFER>(std::span{raw})
-              .and_then([this] { return clear_status<dw1000::RXFCG, dw1000::RXDFR>(); })
-              .transform_error(dw1000::bus_error);
-        })
-        .and_then([&] {
-          return dw1000::mac::decode<M>(raw).transform_error(dw1000::frame_error);
-        });
+  // receive until a frame passes `wanted` or the deadline, so another pair's
+  // exchange, or noise, costs time but doesn't end this one
+  template <dw1000::mac::Message M, typename Wanted>
+    requires std::predicate<Wanted, const dw1000::mac::Header &>
+  std::expected<dw1000::mac::frame<M>, dw1000::Error> await(int timeout_ms,
+                                                            Wanted wanted) {
+    int budget_ms = timeout_ms;
+
+    while (true) {
+      auto frame = receive_within<M>(budget_ms);
+
+      if (frame ? wanted(frame->header) : !dw1000::passes(frame.error())) {
+        return frame;
+      }
+    }
   }
 
   /*
@@ -304,22 +312,26 @@ public:
    *   t_reply = tx(reply) - rx(poll)          [measured by responder, sent
    * back] tof     = (t_round - t_reply) / 2
    */
-  std::expected<double, dw1000::Error> range(dw1000::Identity self) {
-    const dw1000::mac::Header poll{.sequence = 0,
+  std::expected<double, dw1000::Error>
+  range(dw1000::Identity self, dw1000::ShortAddress peer, uint8_t sequence) {
+    const dw1000::mac::Header poll{.sequence = sequence,
                                    .pan = self.pan,
-                                   .destination = dw1000::BROADCAST,
+                                   .destination = peer,
                                    .source = self.address};
+    const auto answer = [self, peer, sequence](const dw1000::mac::Header &h) {
+      return dw1000::mac::answers(self, peer, sequence, h);
+    };
 
     return send(poll, dw1000::mac::Poll{})
         .and_then([this] { return tx_timestamp(); })
-        .and_then([this](dw1000::Timestamp sent) {
+        .and_then([this, &answer](dw1000::Timestamp sent) {
           // timing reply: its rx timestamp is t_round's end
-          return receive<dw1000::mac::Reply>(20)
+          return await<dw1000::mac::Reply>(20, answer)
               .and_then([this](const auto &) { return rx_timestamp(); })
               .transform([sent](dw1000::Timestamp heard) { return heard - sent; });
         })
-        .and_then([this](dw1000::Ticks round) {
-          return receive<dw1000::mac::Final>(20).transform(
+        .and_then([this, &answer](dw1000::Ticks round) {
+          return await<dw1000::mac::Final>(20, answer).transform(
               [round](const dw1000::mac::frame<dw1000::mac::Final> &final_frame) {
                 return dw1000::meters(
                     round, dw1000::Ticks{final_frame.body
@@ -332,7 +344,11 @@ public:
   // carrying t_reply = tx(reply) - rx(poll).
   std::expected<void, dw1000::Error> respond(dw1000::Identity self,
                                              int timeout_ms = 1000) {
-    return receive<dw1000::mac::Poll>(timeout_ms).and_then(
+    const auto to_me = [self](const dw1000::mac::Header &h) {
+      return dw1000::mac::accepts(self, h);
+    };
+
+    return await<dw1000::mac::Poll>(timeout_ms, to_me).and_then(
         [this, self](const dw1000::mac::frame<dw1000::mac::Poll> &poll) {
           const dw1000::mac::Header back{.sequence = poll.header.sequence,
                                          .pan = self.pan,
@@ -354,6 +370,34 @@ public:
   }
 
 private:
+  template <dw1000::mac::Message M>
+  std::expected<dw1000::mac::frame<M>, dw1000::Error>
+  receive_within(int &budget_ms) {
+    std::array<std::byte, M::wire::bytes> raw{};
+
+    // clear any stale RX event bits first, else a leftover RXFCG makes
+    // poll_status return immediately with no real frame
+    return clear_status<dw1000::RXFCG, dw1000::RXDFR>(dw1000::RxErrors{})
+        .and_then([this] { return start_receive(); })
+        .transform_error(dw1000::bus_error)
+        .and_then([&] { return poll_status<dw1000::RXFCG>(budget_ms); })
+        .and_then([this] {
+          return read<dw1000::Map::RX_FINFO>().transform_error(dw1000::bus_error);
+        })
+        .and_then([&](auto finfo) -> std::expected<void, dw1000::Error> {
+          if (payload_length(finfo) != raw.size()) {
+            return std::unexpected(dw1000::Error::Length);
+          }
+
+          return read<dw1000::Map::RX_BUFFER>(std::span{raw})
+              .and_then([this] { return clear_status<dw1000::RXFCG, dw1000::RXDFR>(); })
+              .transform_error(dw1000::bus_error);
+        })
+        .and_then([&] {
+          return dw1000::mac::decode<M>(raw).transform_error(dw1000::frame_error);
+        });
+  }
+
   std::expected<dw1000::Timestamp, dw1000::Error> rx_timestamp() {
     return get_rx_timestamp().transform_error(dw1000::bus_error);
   }
@@ -396,10 +440,15 @@ private:
     return write<dw1000::Map::SYS_CTRL>(dw1000::TRXOFF{true});
   }
 
-  // poll SYS_STATUS until `mask` is set, an RX error appears, or we time out
+  // poll SYS_STATUS until `mask` is set, an RX error appears, or the budget
+  // runs out. Every read spends a millisecond of it, a hit included, so a
+  // listener that keeps hearing frames it doesn't want still reaches its
+  // deadline
   template <typename Event>
-  std::expected<void, dw1000::Error> poll_status(int timeout_ms) {
-    for (int i = 0; i < timeout_ms; ++i) {
+  std::expected<void, dw1000::Error> poll_status(int &budget_ms) {
+    while (budget_ms > 0) {
+      --budget_ms;
+
       auto s = read<dw1000::Map::SYS_STATUS>();
       if (!s) {
         return std::unexpected(dw1000::Error::Bus);

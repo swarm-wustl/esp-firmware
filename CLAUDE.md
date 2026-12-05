@@ -350,10 +350,14 @@ constant the sim needs belongs there, not restated in `sim/`.
 - anchors are declared once, in `sim.sh`'s `ANCHORS`, as static `map ->
   anchor_N` frames. The sim ranges them in turn, one per period, and puts the
   anchor's frame in the `Range`'s `header.frame_id`, since `Range` has no other
-  way to say which peer answered. TODO: the board still stamps its own
-  `uwb_link`, and DWM frames carry no address to range a chosen anchor with,
-  so `uwb_fix` drops the board's ranges until both change
-- frames are per robot: `<ns>/odom`, `<ns>/base_link`, `<ns>/uwb_link`, with
+  way to say which peer answered. The board does the same: it polls anchor
+  `round % CONFIG_SWARM_UWB_ANCHORS` by its short address (`Uwb::turn`,
+  `components/dwm/uwb_network.h`), keeps only frames that pass
+  `mac::answers`, and its `UwbRange` stream takes its frame from the payload
+  (`Uwb::range_frame`) -- a `ROS::streams` whose `FrameId` is a function
+  writes into storage the session holds, so nothing allocates per message.
+  Untested on the bench
+- frames are per robot: `<ns>/odom` and `<ns>/base_link`, with
   only `map` shared. `Robot::frame_in` joins them at compile time on the board,
   from `CONFIG_SWARM_ROS_NAMESPACE`; the sim, one binary for every namespace,
   joins the same suffixes at runtime, and `sim.sh` hands the EKF its frames as
