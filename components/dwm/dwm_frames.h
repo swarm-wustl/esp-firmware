@@ -164,7 +164,5 @@ constexpr bool answers(Identity self, ShortAddress peer, uint8_t sequence,
 #endif
 
 // TODO next steps for addressed ranging:
-// 6. [dwm_mock] tests pinning every octet of a whole exchange, which wants a
-//    mock that answers each read from a script rather than one response
 // 7. bench: software filter first, then SYS_CFG FFEN + FFAD + RXAUTR (without
 //    RXAUTR a rejected frame leaves the receiver idle)

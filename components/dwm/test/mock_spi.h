@@ -3,6 +3,8 @@
 
 #include <array>
 #include <cstddef>
+#include <deque>
+#include <map>
 #include <expected>
 #include <optional>
 #include <span>
@@ -21,15 +23,36 @@ struct Transfer {
   size_t rx;
 };
 
+// a read is answered by what it addresses, not by when it comes: each read
+// header has its own queue, taken in turn with the last one held, so a driver
+// that adds or reorders a read doesn't shift every answer after it. A read
+// with no queue gets read_response
 struct Transcript {
   std::vector<Transfer> transfers;
   std::vector<std::byte> read_response;
+  std::map<std::vector<std::byte>, std::deque<std::vector<std::byte>>> answers;
   std::optional<HAL::SpiError> fail_with;
 
   void clear() {
     transfers.clear();
     read_response.clear();
+    answers.clear();
     fail_with.reset();
+  }
+
+  const std::vector<std::byte> &response_to(const std::vector<std::byte> &tx) {
+    const auto queue = answers.find(tx);
+
+    if (queue == answers.end() || queue->second.empty()) {
+      return read_response;
+    }
+    if (queue->second.size() > 1) {
+      held = std::move(queue->second.front());
+      queue->second.pop_front();
+      return held;
+    }
+
+    return queue->second.front();
   }
 
   std::vector<std::vector<std::byte>> writes() const {
@@ -43,6 +66,9 @@ struct Transcript {
 
     return out;
   }
+
+private:
+  std::vector<std::byte> held;
 };
 
 struct MockSpiBus {
@@ -70,11 +96,14 @@ public:
     if (transcript_->fail_with) {
       return std::unexpected(*transcript_->fail_with);
     }
+    if (rx.empty()) {
+      return {};
+    }
+
+    const auto &response = transcript_->response_to(transcript_->transfers.back().tx);
 
     for (size_t i = 0; i < rx.size(); ++i) {
-      rx[i] = i < transcript_->read_response.size()
-                  ? transcript_->read_response[i]
-                  : std::byte{0};
+      rx[i] = i < response.size() ? response[i] : std::byte{0};
     }
 
     return {};

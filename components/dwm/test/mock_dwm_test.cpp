@@ -3,10 +3,12 @@
 #include "peripheral_hal.h"
 #include "system.h"
 #include "unity.h"
+#include "uwb_network.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <initializer_list>
 #include <tuple>
@@ -399,4 +401,163 @@ TEST_CASE("meters: half the round less the reply, at the speed of light",
   const dw1000::Ticks round{reply.count() + 2 * 1000};
 
   TEST_ASSERT_DOUBLE_WITHIN(1e-3, 4.6917, dw1000::meters(round, reply));
+}
+
+namespace {
+namespace mac = dw1000::mac;
+using dw1000::Ticks;
+using dw1000::Timestamp;
+
+constexpr dw1000::Identity kRobot = Uwb::identity({Uwb::Role::Robot, 1});
+constexpr dw1000::Identity kAnchor = Uwb::identity({Uwb::Role::Anchor, 2});
+constexpr dw1000::Identity kOtherAnchor = Uwb::identity({Uwb::Role::Anchor, 3});
+
+constexpr Timestamp kPollSent{1'000};
+constexpr Ticks kHeld{500'000};
+constexpr Ticks kFlight{1'000};
+constexpr Timestamp kReplyHeard{std::to_underlying(kPollSent) +
+                                (kHeld + 2 * kFlight).count()};
+
+template <typename R, Registers::Field... Fs>
+  requires(R::template holds<Fs> && ...)
+void answer(Transcript &transcript, Fs... fs) {
+  const auto octets = Registers::to_bytes<R>((uint64_t{0} | ... | fs.bits()));
+  const auto key = dw1000::header<R::address>(false);
+
+  transcript.answers[{key.begin(), key.end()}].emplace_back(octets.begin(),
+                                                            octets.end());
+}
+
+// a frame as the chip holds it: its length in RX_FINFO, counting the FCS, and
+// its octets in RX_BUFFER
+template <size_t N>
+void arrives(Transcript &transcript, const std::array<std::byte, N> &frame) {
+  answer<Map::RX_FINFO>(transcript,
+                        dw1000::RXFLEN{static_cast<uint8_t>(N + 2)});
+
+  const auto key = dw1000::header<Map::RX_BUFFER::address>(false);
+  transcript.answers[{key.begin(), key.end()}].emplace_back(frame.begin(),
+                                                            frame.end());
+}
+
+constexpr mac::Header header(dw1000::Identity from, dw1000::Identity to,
+                             uint8_t sequence) {
+  return {.sequence = sequence,
+          .pan = from.pan,
+          .destination = to.address,
+          .source = from.address};
+}
+
+std::vector<std::vector<std::byte>> transmitted(const Transcript &transcript) {
+  std::vector<std::vector<std::byte>> out;
+
+  for (const auto &write : transcript.writes()) {
+    if (write.front() == std::byte{0x89}) {
+      out.emplace_back(write.begin() + 1, write.end());
+    }
+  }
+
+  return out;
+}
+
+template <size_t N>
+void check_frame(const std::array<std::byte, N> &expected,
+                 const std::vector<std::byte> &actual) {
+  check_bytes({expected.begin(), expected.end()}, actual);
+}
+} // namespace
+
+TEST_CASE("range: the poll names the anchor, and the answer is its distance",
+          "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  Transcript &t = fixture.transcript;
+
+  answer<Map::SYS_STATUS>(t, dw1000::TXFRS{true});
+  answer<Map::SYS_STATUS>(t, dw1000::RXFCG{true});
+  answer<Map::TX_TIME>(t, dw1000::TX_STAMP{kPollSent});
+  answer<Map::RX_TIME>(t, dw1000::RX_STAMP{kReplyHeard});
+  arrives(t, mac::encode(header(kAnchor, kRobot, 7), mac::Reply{}));
+  arrives(t, mac::encode(header(kAnchor, kRobot, 7),
+                         mac::Final{mac::REPLY_TIME{kHeld.count()}}));
+
+  const auto meters = fixture.dwm.range(kRobot, kAnchor.address, 7);
+
+  TEST_ASSERT_TRUE(meters.has_value());
+  TEST_ASSERT_EQUAL_DOUBLE(dw1000::meters(kHeld + 2 * kFlight, kHeld), *meters);
+
+  const auto sent = transmitted(t);
+  TEST_ASSERT_EQUAL_UINT32(1, sent.size());
+  // frame control, sequence 7, PAN 0x5357, anchor 2, robot 1, poll
+  check_bytes(bytes({0x41, 0x88, 0x07, 0x57, 0x53, 0x02, 0x0A, 0x01, 0x01,
+                     0x01}),
+              sent[0]);
+}
+
+TEST_CASE("range: another pair's answer and a late one are passed over",
+          "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  Transcript &t = fixture.transcript;
+
+  answer<Map::SYS_STATUS>(t, dw1000::TXFRS{true});
+  answer<Map::SYS_STATUS>(t, dw1000::RXFCG{true});
+  answer<Map::TX_TIME>(t, dw1000::TX_STAMP{kPollSent});
+  answer<Map::RX_TIME>(t, dw1000::RX_STAMP{kReplyHeard});
+  arrives(t, mac::encode(header(kOtherAnchor, kRobot, 7), mac::Reply{}));
+  arrives(t, mac::encode(header(kAnchor, kRobot, 6), mac::Reply{}));
+  arrives(t, mac::encode(header(kAnchor, kRobot, 7), mac::Reply{}));
+  arrives(t, mac::encode(header(kAnchor, kRobot, 7),
+                         mac::Final{mac::REPLY_TIME{kHeld.count()}}));
+
+  const auto meters = fixture.dwm.range(kRobot, kAnchor.address, 7);
+
+  TEST_ASSERT_TRUE(meters.has_value());
+  TEST_ASSERT_EQUAL_DOUBLE(dw1000::meters(kHeld + 2 * kFlight, kHeld), *meters);
+
+  // the distance alone can't tell which reply was taken: the exchange ends on
+  // the same final either way. The reply's timestamp is read the moment it
+  // is, so the frames read before it say which
+  const auto &transfers = t.transfers;
+  const auto stamp = std::ranges::find_if(transfers, [](const Transfer &x) {
+    return x.tx.size() == 1 && x.tx[0] == std::byte{0x15};
+  });
+  TEST_ASSERT_EQUAL(3, std::count_if(transfers.begin(), stamp, [](const Transfer &x) {
+                      return x.tx.size() == 1 && x.tx[0] == std::byte{0x11};
+                    }));
+}
+
+TEST_CASE("respond: reply and final go back to the poll's source, in its round",
+          "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  Transcript &t = fixture.transcript;
+  constexpr Timestamp heard{2'000};
+  constexpr Timestamp replied{std::to_underlying(heard) + kHeld.count()};
+
+  answer<Map::SYS_STATUS>(t, dw1000::RXFCG{true});
+  answer<Map::SYS_STATUS>(t, dw1000::TXFRS{true});
+  answer<Map::RX_TIME>(t, dw1000::RX_STAMP{heard});
+  answer<Map::TX_TIME>(t, dw1000::TX_STAMP{replied});
+  arrives(t, mac::encode(header(kRobot, kAnchor, 9), mac::Poll{}));
+
+  TEST_ASSERT_TRUE(fixture.dwm.respond(kAnchor).has_value());
+
+  const auto sent = transmitted(t);
+  TEST_ASSERT_EQUAL_UINT32(2, sent.size());
+  check_frame(mac::encode(header(kAnchor, kRobot, 9), mac::Reply{}), sent[0]);
+  check_frame(mac::encode(header(kAnchor, kRobot, 9),
+                          mac::Final{mac::REPLY_TIME{kHeld.count()}}),
+              sent[1]);
+}
+
+TEST_CASE("respond: a poll for another anchor goes unanswered", "[dwm_mock]") {
+  Fixture fixture = Fixture::get();
+  Transcript &t = fixture.transcript;
+
+  answer<Map::SYS_STATUS>(t, dw1000::RXFCG{true});
+  arrives(t, mac::encode(header(kRobot, kOtherAnchor, 9), mac::Poll{}));
+
+  const auto result = fixture.dwm.respond(kAnchor, 5);
+
+  TEST_ASSERT_FALSE(result.has_value());
+  TEST_ASSERT_EQUAL(dw1000::Error::Timeout, result.error());
+  TEST_ASSERT_TRUE(transmitted(t).empty());
 }
